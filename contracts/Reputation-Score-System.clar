@@ -260,3 +260,85 @@
     contract-owner: CONTRACT_OWNER
   }
 )
+
+(define-map milestone-achievements
+  { user: principal, milestone: uint }
+  { achieved-at: uint, previous-score: uint }
+)
+
+(define-constant MILESTONE_LEVELS (list u600 u750 u900))
+
+(define-private (check-milestone-achievement (user principal) (old-score uint) (new-score uint))
+  (begin
+    (check-and-record-milestone user old-score new-score u600)
+    (check-and-record-milestone user old-score new-score u750)
+    (check-and-record-milestone user old-score new-score u900)
+    (ok true)
+  )
+)
+
+(define-private (check-milestone-crossed (milestone uint) (old-score uint) (new-score uint))
+  (and (< old-score milestone) (>= new-score milestone))
+)
+
+(define-private (check-and-record-milestone (user principal) (old-score uint) (new-score uint) (milestone uint))
+  (if (check-milestone-crossed milestone old-score new-score)
+    (record-milestone-achievement user milestone old-score)
+    false
+  )
+)
+
+(define-private (record-milestone-achievement (user principal) (milestone uint) (old-score uint))
+  (map-set milestone-achievements
+    { user: user, milestone: milestone }
+    {
+      achieved-at: stacks-block-height,
+      previous-score: old-score
+    }
+  )
+)
+
+(define-private (update-user-scores-with-milestones (user principal) (loan-score uint) (dao-score uint) (dispute-score uint))
+  (let (
+    (current-profile (unwrap-panic (map-get? user-profiles { user: user })))
+    (old-total-score (get total-score current-profile))
+    (new-total-score (/ (+ loan-score dao-score dispute-score) u3))
+    (new-activity-count (+ (get activity-count current-profile) u1))
+  )
+    (map-set user-profiles
+      { user: user }
+      {
+        total-score: new-total-score,
+        loan-score: loan-score,
+        dao-score: dao-score,
+        dispute-score: dispute-score,
+        activity-count: new-activity-count,
+        last-updated: stacks-block-height,
+        reputation-level: (calculate-reputation-level new-total-score)
+      }
+    )
+    (check-milestone-achievement user old-total-score new-total-score)
+  )
+)
+
+(define-read-only (get-milestone-achievement (user principal) (milestone uint))
+  (map-get? milestone-achievements { user: user, milestone: milestone })
+)
+
+(define-read-only (has-achieved-milestone (user principal) (milestone uint))
+  (is-some (map-get? milestone-achievements { user: user, milestone: milestone }))
+)
+
+(define-read-only (get-user-milestones (user principal))
+  (let (
+    (milestone-600 (get-milestone-achievement user u600))
+    (milestone-750 (get-milestone-achievement user u750))
+    (milestone-900 (get-milestone-achievement user u900))
+  )
+    {
+      good-reputation: milestone-600,
+      very-good-reputation: milestone-750,
+      excellent-reputation: milestone-900
+    }
+  )
+)
