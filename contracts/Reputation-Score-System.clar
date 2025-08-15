@@ -5,6 +5,11 @@
 (define-constant ERR_INVALID_ACTIVITY (err u103))
 (define-constant ERR_ALREADY_EXISTS (err u104))
 
+(define-constant ERR_SELF_VOUCH (err u105))
+(define-constant ERR_INSUFFICIENT_REPUTATION (err u106))
+(define-constant ERR_VOUCH_EXISTS (err u107))
+(define-constant ERR_INVALID_STRENGTH (err u108))
+
 (define-map user-profiles
   { user: principal }
   {
@@ -340,5 +345,129 @@
       very-good-reputation: milestone-750,
       excellent-reputation: milestone-900
     }
+  )
+)
+
+(define-map user-vouches
+  { voucher: principal, target: principal }
+  {
+    vouch-type: (string-ascii 10),
+    strength: uint,
+    timestamp: uint,
+    reason: (string-ascii 50)
+  }
+)
+
+(define-map vouch-summary
+  { user: principal }
+  {
+    positive-vouches: uint,
+    negative-vouches: uint,
+    vouch-score-modifier: int,
+    last-vouch-received: uint
+  }
+)
+
+(define-private (calculate-vouch-influence (voucher-score uint))
+  (if (>= voucher-score u750)
+    u3
+    (if (>= voucher-score u600)
+      u2
+      u1
+    )
+  )
+)
+
+(define-public (vouch-for-user (target principal) (vouch-type (string-ascii 10)) (strength uint) (reason (string-ascii 50)))
+  (let (
+    (voucher-profile (map-get? user-profiles { user: tx-sender }))
+    (target-profile (map-get? user-profiles { user: target }))
+    (existing-vouch (map-get? user-vouches { voucher: tx-sender, target: target }))
+  )
+    (if (is-eq tx-sender target)
+      ERR_SELF_VOUCH
+      (if (is-none voucher-profile)
+        ERR_USER_NOT_FOUND
+        (if (is-none target-profile)
+          ERR_USER_NOT_FOUND
+          (if (is-some existing-vouch)
+            ERR_VOUCH_EXISTS
+            (if (or (< strength u1) (> strength u3))
+              ERR_INVALID_STRENGTH
+              (let (
+                (voucher-score (get total-score (unwrap-panic voucher-profile)))
+                (influence (calculate-vouch-influence voucher-score))
+              )
+                (if (< voucher-score u400)
+                  ERR_INSUFFICIENT_REPUTATION
+                  (begin
+                    (map-set user-vouches
+                      { voucher: tx-sender, target: target }
+                      {
+                        vouch-type: vouch-type,
+                        strength: strength,
+                        timestamp: stacks-block-height,
+                        reason: reason
+                      }
+                    )
+                    (update-vouch-summary target vouch-type strength influence)
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+)
+
+(define-private (update-vouch-summary (target principal) (vouch-type (string-ascii 10)) (strength uint) (influence uint))
+  (let (
+    (current-summary (default-to { positive-vouches: u0, negative-vouches: u0, vouch-score-modifier: 0, last-vouch-received: u0 } 
+                     (map-get? vouch-summary { user: target })))
+    (weighted-impact (* strength influence))
+    (is-positive (is-eq vouch-type "POSITIVE"))
+  )
+    (map-set vouch-summary
+      { user: target }
+      {
+        positive-vouches: (if is-positive (+ (get positive-vouches current-summary) u1) (get positive-vouches current-summary)),
+        negative-vouches: (if is-positive (get negative-vouches current-summary) (+ (get negative-vouches current-summary) u1)),
+        vouch-score-modifier: (if is-positive 
+                                (+ (get vouch-score-modifier current-summary) (to-int weighted-impact))
+                                (- (get vouch-score-modifier current-summary) (to-int weighted-impact))),
+        last-vouch-received: stacks-block-height
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-user-vouches (user principal))
+  (map-get? vouch-summary { user: user })
+)
+
+(define-read-only (get-vouch-details (voucher principal) (target principal))
+  (map-get? user-vouches { voucher: voucher, target: target })
+)
+
+(define-read-only (get-enhanced-reputation (user principal))
+  (match (map-get? user-profiles { user: user })
+    profile (let (
+      (base-score (get total-score profile))
+      (vouch-data (default-to { positive-vouches: u0, negative-vouches: u0, vouch-score-modifier: 0, last-vouch-received: u0 } 
+                  (map-get? vouch-summary { user: user })))
+      (vouch-modifier (get vouch-score-modifier vouch-data))
+      (enhanced-score (apply-score-bounds (+ (to-int base-score) vouch-modifier)))
+    )
+      (some {
+        base-reputation: profile,
+        vouch-summary: vouch-data,
+        enhanced-score: enhanced-score,
+        enhanced-level: (calculate-reputation-level enhanced-score)
+      })
+    )
+    none
   )
 )
