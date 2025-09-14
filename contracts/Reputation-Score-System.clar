@@ -10,6 +10,13 @@
 (define-constant ERR_VOUCH_EXISTS (err u107))
 (define-constant ERR_INVALID_STRENGTH (err u108))
 
+(define-constant ERR_DELEGATION_EXISTS (err u109))
+(define-constant ERR_INVALID_DELEGATION_AMOUNT (err u110))
+(define-constant ERR_DELEGATION_NOT_FOUND (err u111))
+(define-constant ERR_DELEGATION_LIMIT_EXCEEDED (err u112))
+(define-constant MAX_DELEGATION_AMOUNT u100)
+(define-constant MAX_DELEGATIONS_PER_USER u5)
+
 (define-map user-profiles
   { user: principal }
   {
@@ -467,6 +474,111 @@
         enhanced-score: enhanced-score,
         enhanced-level: (calculate-reputation-level enhanced-score)
       })
+    )
+    none
+  )
+)
+
+(define-map reputation-delegations
+  { delegator: principal, beneficiary: principal }
+  { amount: uint, created-at: uint, expires-at: uint }
+)
+
+(define-map delegation-summary
+  { user: principal }
+  { total-delegated: uint, total-received: uint, active-delegations: uint }
+)
+
+(define-public (delegate-reputation (beneficiary principal) (amount uint) (duration-blocks uint))
+  (let (
+    (delegator-profile (map-get? user-profiles { user: tx-sender }))
+    (beneficiary-profile (map-get? user-profiles { user: beneficiary }))
+    (existing-delegation (map-get? reputation-delegations { delegator: tx-sender, beneficiary: beneficiary }))
+    (delegator-summary (default-to { total-delegated: u0, total-received: u0, active-delegations: u0 } 
+                       (map-get? delegation-summary { user: tx-sender })))
+  )
+    (if (is-eq tx-sender beneficiary)
+      ERR_SELF_VOUCH
+      (if (is-none delegator-profile)
+        ERR_USER_NOT_FOUND
+        (if (is-none beneficiary-profile)
+          ERR_USER_NOT_FOUND
+          (if (is-some existing-delegation)
+            ERR_DELEGATION_EXISTS
+            (if (or (< amount u10) (> amount MAX_DELEGATION_AMOUNT))
+              ERR_INVALID_DELEGATION_AMOUNT
+              (if (>= (get active-delegations delegator-summary) MAX_DELEGATIONS_PER_USER)
+                ERR_DELEGATION_LIMIT_EXCEEDED
+                (let ((delegator-score (get total-score (unwrap-panic delegator-profile))))
+                  (if (< delegator-score u700)
+                    ERR_INSUFFICIENT_REPUTATION
+                    (begin
+                      (map-set reputation-delegations
+                        { delegator: tx-sender, beneficiary: beneficiary }
+                        { amount: amount, created-at: stacks-block-height, expires-at: (+ stacks-block-height duration-blocks) }
+                      )
+                      (update-delegation-summaries tx-sender beneficiary amount true)
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+)
+
+(define-public (revoke-delegation (beneficiary principal))
+  (let ((delegation (map-get? reputation-delegations { delegator: tx-sender, beneficiary: beneficiary })))
+    (if (is-none delegation)
+      ERR_DELEGATION_NOT_FOUND
+      (let ((delegation-amount (get amount (unwrap-panic delegation))))
+        (map-delete reputation-delegations { delegator: tx-sender, beneficiary: beneficiary })
+        (update-delegation-summaries tx-sender beneficiary delegation-amount false)
+      )
+    )
+  )
+)
+
+(define-private (update-delegation-summaries (delegator principal) (beneficiary principal) (amount uint) (is-creation bool))
+  (let (
+    (delegator-summary (default-to { total-delegated: u0, total-received: u0, active-delegations: u0 } 
+                       (map-get? delegation-summary { user: delegator })))
+    (beneficiary-summary (default-to { total-delegated: u0, total-received: u0, active-delegations: u0 } 
+                         (map-get? delegation-summary { user: beneficiary })))
+  )
+    (map-set delegation-summary { user: delegator }
+      { total-delegated: (if is-creation (+ (get total-delegated delegator-summary) amount) (- (get total-delegated delegator-summary) amount)),
+        total-received: (get total-received delegator-summary),
+        active-delegations: (if is-creation (+ (get active-delegations delegator-summary) u1) (- (get active-delegations delegator-summary) u1)) })
+    (map-set delegation-summary { user: beneficiary }
+      { total-delegated: (get total-delegated beneficiary-summary),
+        total-received: (if is-creation (+ (get total-received beneficiary-summary) amount) (- (get total-received beneficiary-summary) amount)),
+        active-delegations: (get active-delegations beneficiary-summary) })
+    (ok true)
+  )
+)
+
+(define-read-only (get-delegation-details (delegator principal) (beneficiary principal))
+  (map-get? reputation-delegations { delegator: delegator, beneficiary: beneficiary })
+)
+
+(define-read-only (get-user-delegation-summary (user principal))
+  (map-get? delegation-summary { user: user })
+)
+
+(define-read-only (get-effective-reputation (user principal))
+  (match (map-get? user-profiles { user: user })
+    profile (let (
+      (base-score (get total-score profile))
+      (delegation-data (default-to { total-delegated: u0, total-received: u0, active-delegations: u0 } 
+                       (map-get? delegation-summary { user: user })))
+      (received-delegation (get total-received delegation-data))
+      (effective-score (apply-score-bounds (+ (to-int base-score) (to-int received-delegation))))
+    )
+      (some { base-score: base-score, delegated-bonus: received-delegation, effective-score: effective-score })
     )
     none
   )
