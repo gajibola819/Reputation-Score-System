@@ -17,6 +17,13 @@
 (define-constant MAX_DELEGATION_AMOUNT u100)
 (define-constant MAX_DELEGATIONS_PER_USER u5)
 
+(define-constant DECAY_THRESHOLD_BLOCKS u4320)
+(define-constant SEVERE_DECAY_THRESHOLD_BLOCKS u8640)
+(define-constant DECAY_RATE_MINOR u5)
+(define-constant DECAY_RATE_MAJOR u15)
+(define-constant DECAY_RATE_SEVERE u30)
+(define-constant MIN_DECAY_SCORE u200)
+
 (define-map user-profiles
   { user: principal }
   {
@@ -579,6 +586,85 @@
       (effective-score (apply-score-bounds (+ (to-int base-score) (to-int received-delegation))))
     )
       (some { base-score: base-score, delegated-bonus: received-delegation, effective-score: effective-score })
+    )
+    none
+  )
+)
+
+(define-map activity-freshness
+  { user: principal }
+  { last-activity-block: uint, decay-factor: uint }
+)
+
+(define-private (calculate-blocks-since-activity (last-block uint))
+  (if (> stacks-block-height last-block)
+    (- stacks-block-height last-block)
+    u0
+  )
+)
+
+(define-private (calculate-decay-factor (blocks-inactive uint))
+  (if (< blocks-inactive DECAY_THRESHOLD_BLOCKS)
+    u0
+    (if (< blocks-inactive SEVERE_DECAY_THRESHOLD_BLOCKS)
+      DECAY_RATE_MINOR
+      (if (< blocks-inactive (* SEVERE_DECAY_THRESHOLD_BLOCKS u2))
+        DECAY_RATE_MAJOR
+        DECAY_RATE_SEVERE
+      )
+    )
+  )
+)
+
+(define-private (apply-decay-to-score (base-score uint) (decay-percentage uint))
+  (let ((decay-amount (/ (* base-score decay-percentage) u100)))
+    (if (> base-score decay-amount)
+      (let ((decayed-score (- base-score decay-amount)))
+        (if (< decayed-score MIN_DECAY_SCORE)
+          MIN_DECAY_SCORE
+          decayed-score
+        )
+      )
+      MIN_DECAY_SCORE
+    )
+  )
+)
+
+(define-read-only (get-decay-adjusted-reputation (user principal))
+  (match (map-get? user-profiles { user: user })
+    profile (let (
+      (last-updated (get last-updated profile))
+      (blocks-since (calculate-blocks-since-activity last-updated))
+      (decay-factor (calculate-decay-factor blocks-since))
+      (base-total-score (get total-score profile))
+      (adjusted-score (apply-decay-to-score base-total-score decay-factor))
+    )
+      (some {
+        base-reputation: profile,
+        blocks-since-activity: blocks-since,
+        decay-percentage: decay-factor,
+        adjusted-total-score: adjusted-score,
+        adjusted-reputation-level: (calculate-reputation-level adjusted-score)
+      })
+    )
+    none
+  )
+)
+
+(define-read-only (get-activity-freshness-status (user principal))
+  (match (map-get? user-profiles { user: user })
+    profile (let (
+      (last-updated (get last-updated profile))
+      (blocks-since (calculate-blocks-since-activity last-updated))
+    )
+      (some {
+        last-activity-block: last-updated,
+        blocks-since-activity: blocks-since,
+        is-fresh: (< blocks-since DECAY_THRESHOLD_BLOCKS),
+        decay-severity: (if (< blocks-since DECAY_THRESHOLD_BLOCKS) "NONE"
+                         (if (< blocks-since SEVERE_DECAY_THRESHOLD_BLOCKS) "MINOR"
+                          (if (< blocks-since (* SEVERE_DECAY_THRESHOLD_BLOCKS u2)) "MAJOR" "SEVERE")))
+      })
     )
     none
   )
