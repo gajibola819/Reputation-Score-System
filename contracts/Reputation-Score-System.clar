@@ -24,6 +24,11 @@
 (define-constant DECAY_RATE_SEVERE u30)
 (define-constant MIN_DECAY_SCORE u200)
 
+(define-constant RANK_CATEGORY_TOTAL "TOTAL")
+(define-constant RANK_CATEGORY_LOAN "LOAN")
+(define-constant RANK_CATEGORY_DAO "DAO")
+(define-constant RANK_CATEGORY_DISPUTE "DISPUTE")
+
 (define-map user-profiles
   { user: principal }
   {
@@ -668,4 +673,79 @@
     )
     none
   )
+)
+
+
+(define-map leaderboard-entries
+  { rank-category: (string-ascii 20), user: principal }
+  { score: uint, recorded-at: uint }
+)
+
+(define-map category-stats
+  { category: (string-ascii 20) }
+  { total-users: uint, highest-score: uint, average-score: uint }
+)
+
+(define-public (register-for-leaderboard)
+  (match (map-get? user-profiles { user: tx-sender })
+    profile (begin
+      (map-set leaderboard-entries
+        { rank-category: RANK_CATEGORY_TOTAL, user: tx-sender }
+        { score: (get total-score profile), recorded-at: stacks-block-height })
+      (map-set leaderboard-entries
+        { rank-category: RANK_CATEGORY_LOAN, user: tx-sender }
+        { score: (get loan-score profile), recorded-at: stacks-block-height })
+      (map-set leaderboard-entries
+        { rank-category: RANK_CATEGORY_DAO, user: tx-sender }
+        { score: (get dao-score profile), recorded-at: stacks-block-height })
+      (map-set leaderboard-entries
+        { rank-category: RANK_CATEGORY_DISPUTE, user: tx-sender }
+        { score: (get dispute-score profile), recorded-at: stacks-block-height })
+      (ok true)
+    )
+    ERR_USER_NOT_FOUND
+  )
+)
+
+(define-read-only (get-leaderboard-position (user principal) (category (string-ascii 20)))
+  (map-get? leaderboard-entries { rank-category: category, user: user })
+)
+
+(define-read-only (get-user-ranking (user principal))
+  (let (
+    (total-entry (get-leaderboard-position user RANK_CATEGORY_TOTAL))
+    (loan-entry (get-leaderboard-position user RANK_CATEGORY_LOAN))
+    (dao-entry (get-leaderboard-position user RANK_CATEGORY_DAO))
+    (dispute-entry (get-leaderboard-position user RANK_CATEGORY_DISPUTE))
+  )
+    (some {
+      total-rank: total-entry,
+      loan-rank: loan-entry,
+      dao-rank: dao-entry,
+      dispute-rank: dispute-entry
+    })
+  )
+)
+
+(define-read-only (is-top-performer (user principal) (threshold uint))
+  (match (get-leaderboard-position user RANK_CATEGORY_TOTAL)
+    entry (ok (>= (get score entry) threshold))
+    (ok false)
+  )
+)
+
+(define-public (update-category-stats (category (string-ascii 20)) (total uint) (highest uint) (average uint))
+  (if (is-eq tx-sender CONTRACT_OWNER)
+    (begin
+      (map-set category-stats
+        { category: category }
+        { total-users: total, highest-score: highest, average-score: average })
+      (ok true)
+    )
+    ERR_UNAUTHORIZED
+  )
+)
+
+(define-read-only (get-category-statistics (category (string-ascii 20)))
+  (map-get? category-stats { category: category })
 )
